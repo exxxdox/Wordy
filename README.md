@@ -98,7 +98,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 .\wordy.ps1 build -Clean -NoPause
 ```
 
-`wordy.ps1` 不带参数时默认启动应用。`dev.cmd` 也可双击启动，或转发参数（例如 `dev.cmd build -Clean -NoPause`）。
+`wordy.ps1` 不带参数时默认启动应用。
 
 `init` 和 `build` 默认结束后等待回车，自动化执行时加 `-NoPause`；`-Clean` 执行 `cargo clean`。
 
