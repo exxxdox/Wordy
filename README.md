@@ -1,7 +1,6 @@
 # Wordy
 
-<img width="1112" height="148" alt="Wordy 悬浮输入框" src="https://github.com/user-attachments/assets/a7ffc412-692c-49af-9385-2e19d31bd91e" />
-
+![Wordy 悬浮输入框](docs/wordy-input.png)
 
 常驻热键输入 → TTS 生成 → 播放：支持通过 Windows 原生“侦听此设备”和 VB-CABLE，将 TTS 与麦克风输出到同一虚拟设备。
 
@@ -20,6 +19,7 @@
 ### 输入框朗读
 
 - 按 **F6** 唤出或收起悬浮输入框，回车朗读，Esc 收起
+- 输入文字后，右侧朗读按钮会亮起。点击它可朗读并保留输入框，方便继续修改
 - 朗读可打断：再次提交、选择轮盘或播放音频都会停止当前朗读
 
 ### 聊天轮盘

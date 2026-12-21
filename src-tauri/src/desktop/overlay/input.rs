@@ -1,5 +1,9 @@
 use super::paint::*;
 use super::*;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 
 pub(super) unsafe extern "system" fn overlay_proc(
     hwnd: HWND,
@@ -48,8 +52,15 @@ pub(super) unsafe extern "system" fn overlay_proc(
                 return 0;
             }
             WM_TIMER if wp == GLASS_TIMER => {
-                sync_overlay_glass(hwnd);
+                // A late WM_TIMER can arrive after the overlay has already closed.
+                if IsWindowVisible(hwnd) == 0 || !advance_motion(hwnd, true) {
+                    KillTimer(hwnd, GLASS_TIMER);
+                }
                 return 0;
+            }
+            WM_SETTINGCHANGE if wp == SPI_SETCLIENTAREAANIMATION as usize => {
+                start_motion(hwnd);
+                None
             }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
@@ -61,33 +72,38 @@ pub(super) unsafe extern "system" fn overlay_proc(
                 EndPaint(hwnd, &paint);
                 return 0;
             }
-            WM_DRAWITEM if wp == READ as usize || wp == SETTINGS as usize => {
+            WM_DRAWITEM if matches!(wp as i32, PROMPT | READ | SETTINGS) => {
                 let item = &*(lp as *const DRAWITEMSTRUCT);
-                let mut origin = POINT::default();
-                ClientToScreen(item.hwndItem, &mut origin);
-                ScreenToClient(hwnd, &mut origin);
-                let hovered = GetPropW(hwnd, w!("WordyHoverIcon")) as usize == wp
-                    || (wp == SETTINGS as usize && GetFocus() == item.hwndItem);
-                let enabled = IsWindowEnabled(item.hwndItem) != 0;
-                let color = capsule_icon_color(wp == SETTINGS as usize, hovered, enabled);
-                paint_capsule(
-                    hwnd,
-                    item.hDC,
-                    item.rcItem,
-                    origin.x,
-                    origin.y,
-                    Some(color),
-                    wp == SETTINGS as usize,
-                    true,
-                );
+                let button = item.hwndItem;
+                let width = item.rcItem.right - item.rcItem.left;
+                let height = item.rcItem.bottom - item.rcItem.top;
+                if width > 0 && height > 0 {
+                    // Sample in the child's own bounds so fractional DPI scaling can't shift the icon.
+                    let pixels = if wp == PROMPT as usize {
+                        waveform_pixels(width, height, capsule_glow(hwnd))
+                    } else {
+                        let level =
+                            |key| GetPropW(button, key) as usize as f32 / BUTTON_STEPS as f32;
+                        let enabled = IsWindowEnabled(button) != 0;
+                        button_pixels(
+                            width,
+                            height,
+                            wp == SETTINGS as usize,
+                            if enabled { level(READY) } else { 0.0 },
+                            if enabled { level(HOVER) } else { 0.0 },
+                            enabled && GetCapture() == button,
+                        )
+                    };
+                    blit_pixels(item.hDC, item.rcItem, &pixels);
+                }
                 return 1;
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let dc = wp as HDC;
-                let text = if matches!(GetDlgCtrlID(lp as HWND), PROMPT | HINT) {
-                    [152, 152, 157]
+                let text = if GetDlgCtrlID(lp as HWND) == HINT {
+                    [167, 168, 177]
                 } else {
-                    [245, 245, 247]
+                    [255, 247, 234]
                 };
                 SetTextColor(dc, colorref(text));
                 SetBkMode(dc, TRANSPARENT as i32);
@@ -156,6 +172,9 @@ pub(super) unsafe extern "system" fn edit_proc(
             }
         }
         let result = DefSubclassProc(hwnd, msg, wp, lp);
+        if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) {
+            start_motion(parent);
+        }
         if msg == WM_IME_ENDCOMPOSITION {
             RemovePropW(hwnd, w!("WordyImeComposing"));
             sync_hint(parent, hwnd);
@@ -198,21 +217,52 @@ pub(super) unsafe extern "system" fn overlay_button_proc(
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(overlay_button_proc), id);
             }
+            WM_MOUSEMOVE
+                if GetPropW(hwnd, HOVERED).is_null()
+                    && IsWindowEnabled(hwnd) != 0
+                    && inside_button(hwnd, lp) =>
+            {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // Starting the transition once on entry avoids polling the cursor while typing.
+                if TrackMouseEvent(&mut track) != 0 {
+                    SetPropW(hwnd, HOVERED, ptr::without_provenance_mut(1));
+                    start_motion(parent);
+                }
+            }
+            WM_ENABLE if wp == 0 => {
+                // A disabled action cannot be pressed. Avoid scheduling frames
+                // for a fade that would be invisible in its disabled state.
+                for key in [HOVER, HOVERED, READY] {
+                    RemovePropW(hwnd, key);
+                }
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            WM_MOUSELEAVE | WM_ENABLE => {
+                RemovePropW(hwnd, HOVERED);
+                start_motion(parent);
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => start_motion(parent),
+            WM_CAPTURECHANGED => {
+                // Capture can also be lost to another window without a button-up.
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
             WM_LBUTTONDOWN if IsWindowEnabled(hwnd) != 0 => {
                 // Clicking an icon leaves the native text editor and its caret focused.
                 SetCapture(hwnd);
+                InvalidateRect(hwnd, ptr::null(), 0);
                 return 0;
             }
             WM_LBUTTONUP if GetCapture() == hwnd => {
                 ReleaseCapture();
-                let mut rect = RECT::default();
-                GetClientRect(hwnd, &mut rect);
-                let x = i32::from(lp as i16);
-                let y = i32::from((lp >> 16) as i16);
-                if (rect.left..rect.right).contains(&x)
-                    && (rect.top..rect.bottom).contains(&y)
-                    && IsWindowEnabled(hwnd) != 0
-                {
+                if inside_button(hwnd, lp) && IsWindowEnabled(hwnd) != 0 {
                     post_overlay(parent, command);
                 }
                 return 0;
@@ -246,6 +296,14 @@ pub(super) unsafe extern "system" fn overlay_button_proc(
     }
 }
 
+fn inside_button(hwnd: HWND, lp: LPARAM) -> bool {
+    // Mouse capture continues to send negative client coordinates while dragging out.
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect) };
+    (rect.left..rect.right).contains(&i32::from(lp as i16))
+        && (rect.top..rect.bottom).contains(&i32::from((lp >> 16) as i16))
+}
+
 fn move_overlay_shadow(hwnd: HWND) {
     unsafe {
         let shadow = GetPropW(hwnd, w!("WordyShadow"));
@@ -264,58 +322,71 @@ fn move_overlay_shadow(hwnd: HWND) {
     }
 }
 
-fn sync_overlay_glass(hwnd: HWND) {
+pub(super) fn motion_enabled() -> bool {
+    // Windows' Animation Effects preference also applies to owner-drawn controls.
+    let mut enabled = 0_i32;
     unsafe {
-        let previous = GetPropW(hwnd, w!("WordyFocusGlow")) as usize;
-        let focused = GetFocus();
-        let active = focused == hwnd || IsChild(hwnd, focused) != 0;
-        let step = if active {
-            (previous + 1).min(GLOW_STEPS)
-        } else {
-            previous.saturating_sub(1)
-        };
-        let read = GetDlgItem(hwnd, READ);
-        let settings = GetDlgItem(hwnd, SETTINGS);
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor);
-        let is_over = |child| {
-            let mut bounds = RECT::default();
-            GetWindowRect(child, &mut bounds) != 0
-                && (bounds.left..bounds.right).contains(&cursor.x)
-                && (bounds.top..bounds.bottom).contains(&cursor.y)
-        };
-        let hovered = if is_over(settings) {
-            SETTINGS
-        } else if IsWindowEnabled(read) != 0 && is_over(read) {
-            READ
-        } else {
-            0
-        };
-        let previous_hover = GetPropW(hwnd, w!("WordyHoverIcon")) as i32;
-        if previous_hover != hovered {
-            if hovered == 0 {
-                RemovePropW(hwnd, w!("WordyHoverIcon"));
-            } else {
-                SetPropW(
-                    hwnd,
-                    w!("WordyHoverIcon"),
-                    ptr::without_provenance_mut(hovered as usize),
-                );
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            ptr::from_mut(&mut enabled).cast(),
+            0,
+        );
+    }
+    enabled != 0
+}
+
+pub(super) fn start_motion(hwnd: HWND) {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return;
+        }
+        if !motion_enabled() || SetTimer(hwnd, GLASS_TIMER, 16, None) == 0 {
+            KillTimer(hwnd, GLASS_TIMER);
+            advance_motion(hwnd, false);
+        }
+    }
+}
+
+// Keep independent progress on each HWND. Reversing a transition picks up where
+// it left off, and no more timer messages are needed once all axes have settled.
+pub(super) fn advance_motion(hwnd: HWND, animate: bool) -> bool {
+    unsafe {
+        let mut moving = false;
+        let mut advance = |window, key, active, steps: usize| {
+            let current = GetPropW(window, key) as usize;
+            let target = if active { steps } else { 0 };
+            if current == target {
+                return false;
             }
-            for button in [read, settings] {
+            let next = if !animate {
+                target
+            } else if current < target {
+                current + 1
+            } else {
+                current - 1
+            };
+            moving |= next != target;
+            if next == 0 {
+                RemovePropW(window, key);
+            } else {
+                SetPropW(window, key, ptr::without_provenance_mut(next));
+            }
+            true
+        };
+        let focus = GetFocus();
+        let active = focus == hwnd || IsChild(hwnd, focus) != 0;
+        for id in [READ, SETTINGS] {
+            let button = GetDlgItem(hwnd, id);
+            let enabled = IsWindowEnabled(button) != 0;
+            let hot = enabled && (!GetPropW(button, HOVERED).is_null() || focus == button);
+            let changed = advance(button, HOVER, hot, BUTTON_STEPS);
+            if (id == READ && advance(button, READY, enabled, BUTTON_STEPS)) || changed {
                 InvalidateRect(button, ptr::null(), 0);
             }
         }
-        if previous != step {
-            if step == 0 {
-                RemovePropW(hwnd, w!("WordyFocusGlow"));
-            } else {
-                SetPropW(
-                    hwnd,
-                    w!("WordyFocusGlow"),
-                    ptr::without_provenance_mut(step),
-                );
-            }
+        if advance(hwnd, FOCUS_GLOW, active, GLOW_STEPS) {
+            InvalidateRect(GetDlgItem(hwnd, PROMPT), ptr::null(), 0);
             let backdrop = GetPropW(hwnd, w!("WordyShadow")) as HWND;
             let opacity = GetPropW(hwnd, OVERLAY_OPACITY) as usize as f64 / 1000.0;
             let mut rect = RECT::default();
@@ -331,6 +402,7 @@ fn sync_overlay_glass(hwnd: HWND) {
                 );
             }
         }
+        moving
     }
 }
 

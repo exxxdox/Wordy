@@ -2,7 +2,9 @@ use std::{io, mem, ptr};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAK;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX};
+use windows_sys::Win32::System::SystemServices::{
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
+};
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP,
     TTTOOLINFOW,
@@ -14,7 +16,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::w;
+use windows_sys::core::{PCWSTR, w};
 
 use crate::config::{Settings, WindowPosition};
 use crate::wheel::Point;
@@ -43,6 +45,11 @@ const WIDTH: i32 = BODY_WIDTH + SHADOW_PAD * 2;
 const HEIGHT: i32 = BODY_HEIGHT + SHADOW_PAD * 2;
 const GLASS_TIMER: usize = 4;
 const GLOW_STEPS: usize = 10;
+const BUTTON_STEPS: usize = 7;
+const FOCUS_GLOW: PCWSTR = w!("WordyFocusGlow");
+const READY: PCWSTR = w!("WordyReady");
+const HOVER: PCWSTR = w!("WordyHover");
+const HOVERED: PCWSTR = w!("WordyHovered");
 
 mod input;
 mod paint;
@@ -51,16 +58,15 @@ use input::{edit_proc, enable_read, overlay_button_proc, overlay_proc, sync_hint
 use paint::{capsule_glow, draw_backdrop};
 // LWA_COLORKEY treats exactly this RGB as transparent; the input surface paints it everywhere text is not.
 // Matches the capsule mid-tone, so antialiased glyph edges blend into the backdrop.
-const OVERLAY_KEY: u32 = 0x002a_3038;
-const OVERLAY_OPACITY: windows_sys::core::PCWSTR = w!("WordyOpacity");
+const OVERLAY_KEY: u32 = 0x0026_2221;
+const OVERLAY_OPACITY: PCWSTR = w!("WordyOpacity");
 
 pub struct Overlay {
     hwnd: HWND,
     backdrop: HWND,
     entry: HWND,
     font: HFONT,
-    prompt_font: HFONT,
-    // Family and DPI the two fonts were created for; reopening reuses them.
+    // Reuse the EDIT font for its hint and across reopens at the same DPI.
     font_key: Option<(String, u32)>,
     previous_foreground: HWND,
 }
@@ -99,7 +105,6 @@ impl Overlay {
                 backdrop: ptr::null_mut(),
                 entry: ptr::null_mut(),
                 font: ptr::null_mut(),
-                prompt_font: ptr::null_mut(),
                 font_key: None,
                 previous_foreground: ptr::null_mut(),
             };
@@ -133,7 +138,8 @@ impl Overlay {
                 return Err(io::Error::last_os_error());
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, host as isize);
-            overlay.control(instance, w!("STATIC"), w!(">"), PROMPT, SS_CENTERIMAGE)?;
+            // Keep the waveform independent of the user's chosen text font.
+            overlay.control(instance, w!("STATIC"), w!(""), PROMPT, SS_OWNERDRAW)?;
             overlay.entry = overlay.control(
                 instance,
                 w!("EDIT"),
@@ -280,17 +286,25 @@ impl Overlay {
             );
             let x = x.clamp(rect.left, rect.left.max(rect.right - width));
             let y = y.clamp(rect.top, rect.top.max(rect.bottom - height));
+            // Render the final frame before revealing the window when motion is disabled.
+            if !input::motion_enabled() {
+                SetPropW(
+                    self.hwnd,
+                    FOCUS_GLOW,
+                    ptr::without_provenance_mut(GLOW_STEPS),
+                );
+            }
             self.paint_shadow(x, y, width, height, settings.overlay_opacity)?;
             let region = CreateRoundRectRgn(px(9), px(9), px(547) + 1, px(65) + 1, px(40), px(40));
             if SetWindowRgn(self.hwnd, region, 0) == 0 {
                 DeleteObject(region);
             }
             for (id, x, y, w, h) in [
-                (PROMPT, 18, 25, 18, 24),
-                (ENTRY, 40, 22, 396, 31),
+                (PROMPT, 23, 25, 22, 24),
+                (ENTRY, 51, 22, 392, 31),
                 // Leave room for the empty EDIT's caret.
-                (HINT, 44, 22, 392, 31),
-                (READ, 442, 19, 36, 36),
+                (HINT, 55, 22, 388, 29),
+                (READ, 450, 19, 36, 36),
                 (SETTINGS, 496, 19, 36, 36),
             ] {
                 let child = GetDlgItem(self.hwnd, id);
@@ -341,7 +355,7 @@ impl Overlay {
             SetTimer(self.hwnd, 1, 30, None);
             SetTimer(self.hwnd, 2, 90, None);
             SetTimer(self.hwnd, 3, 180, None);
-            SetTimer(self.hwnd, GLASS_TIMER, 16, None);
+            input::start_motion(self.hwnd);
         }
         Ok(())
     }
@@ -374,7 +388,13 @@ impl Overlay {
 
     fn set_visual_settings(&mut self, settings: &Settings, dpi: u32) -> io::Result<()> {
         let pixel = |value| (value * dpi as i32 + 48) / 96;
-        let family = crate::config::ui_font_family(&settings.ui_font);
+        // GDI falls back to a thin serif for Chinese in Segoe UI. Use the same
+        // CJK family as the settings page unless the user chose a font.
+        let family = if settings.ui_font.is_empty() {
+            "Microsoft YaHei UI"
+        } else {
+            &settings.ui_font
+        };
         let key = (family.to_owned(), dpi);
         let font_name = wide(family);
         let placeholder = wide(&settings.overlay_placeholder);
@@ -385,28 +405,16 @@ impl Overlay {
             }
             sync_hint(self.hwnd, self.entry);
             if self.font_key.as_ref() != Some(&key) {
-                for (child, size, weight, slot) in [
-                    (self.entry, 24, FW_NORMAL, &mut self.font),
-                    (
-                        GetDlgItem(self.hwnd, PROMPT),
-                        20,
-                        FW_MEDIUM,
-                        &mut self.prompt_font,
-                    ),
-                ] {
-                    let font = overlay_font(-pixel(size), weight as i32, &font_name);
-                    if !font.is_null() {
-                        SendMessageW(child, WM_SETFONT, font as usize, 0);
-                        if child == self.entry {
-                            SendMessageW(hint, WM_SETFONT, font as usize, 0);
-                        }
-                        let old = mem::replace(slot, font);
-                        if !old.is_null() {
-                            DeleteObject(old);
-                        }
+                let font = overlay_font(-pixel(21), &font_name);
+                if !font.is_null() {
+                    SendMessageW(self.entry, WM_SETFONT, font as usize, 0);
+                    SendMessageW(hint, WM_SETFONT, font as usize, 0);
+                    let old = mem::replace(&mut self.font, font);
+                    if !old.is_null() {
+                        DeleteObject(old);
                     }
+                    self.font_key = Some(key);
                 }
-                self.font_key = Some(key);
             }
             RedrawWindow(
                 self.hwnd,
@@ -453,11 +461,24 @@ impl Overlay {
     pub fn hide(&mut self, restore_focus: bool) {
         // Restore the previous foreground before the TTS worker injects push-to-talk.
         unsafe {
-            KillTimer(self.hwnd, GLASS_TIMER);
-            RemovePropW(self.hwnd, w!("WordyFocusGlow"));
-            RemovePropW(self.hwnd, w!("WordyHoverIcon"));
             ShowWindow(self.hwnd, SW_HIDE);
             ShowWindow(self.backdrop, SW_HIDE);
+            // Hide first so focus loss cannot restart a transition during teardown.
+            for timer in [1, 2, 3, GLASS_TIMER] {
+                KillTimer(self.hwnd, timer);
+            }
+            // SW_HIDE alone leaves capture attached if the shortcut interrupts a press.
+            let capture = GetCapture();
+            if capture == self.hwnd || IsChild(self.hwnd, capture) != 0 {
+                ReleaseCapture();
+            }
+            RemovePropW(self.hwnd, FOCUS_GLOW);
+            for id in [READ, SETTINGS] {
+                let button = GetDlgItem(self.hwnd, id);
+                for key in [HOVER, HOVERED, READY] {
+                    RemovePropW(button, key);
+                }
+            }
             if restore_focus
                 && !self.previous_foreground.is_null()
                 && IsWindow(self.previous_foreground) != 0
@@ -495,21 +516,18 @@ impl Drop for Overlay {
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
-            if !self.prompt_font.is_null() {
-                DeleteObject(self.prompt_font);
-            }
         }
     }
 }
 
-fn overlay_font(height: i32, weight: i32, name: &[u16]) -> HFONT {
+fn overlay_font(height: i32, name: &[u16]) -> HFONT {
     unsafe {
         CreateFontW(
             height,
             0,
             0,
             0,
-            weight,
+            FW_NORMAL as i32,
             0,
             0,
             0,
@@ -539,10 +557,11 @@ mod overlay_visual_tests {
         assert_ne!(rest.pixels[center + 3], other.pixels[center + 3]);
         let focused = overlay_bitmap(WIDTH as u32, HEIGHT as u32, 0.7, 1.0);
         assert_eq!(rest.pixels[center + 3], focused.pixels[center + 3]);
-        assert!(
-            focused.pixels[center] > rest.pixels[center],
-            "the focus glow must add blue to the premultiplied frame"
-        );
+        let tint = |channel: usize| {
+            i16::from(focused.pixels[center + channel]) - i16::from(rest.pixels[center + channel])
+        };
+        // The graphite base is slightly cool. The warm tint adds more red than blue.
+        assert!(tint(2) > tint(0) && tint(2) > 0);
     }
 
     #[test]
@@ -551,7 +570,7 @@ mod overlay_visual_tests {
         let bottom = capsule_color(200.0, 55.5, 0.0);
         let focused = capsule_color(200.0, 55.5, 1.0);
         assert!(top[0] > bottom[0]);
-        assert!(focused[2] > bottom[2]);
+        assert!(focused[0] > bottom[0] && focused[0] > focused[2]);
     }
 
     #[test]
@@ -597,11 +616,77 @@ mod overlay_visual_tests {
     }
 
     #[test]
-    fn read_only_highlights_for_actionable_text_and_gear_always_can_highlight() {
-        assert_eq!(capsule_icon_color(false, true, false), [188, 188, 188]);
-        assert_eq!(capsule_icon_color(false, false, true), [152, 152, 157]);
-        assert_eq!(capsule_icon_color(false, true, true), [64, 156, 255]);
-        assert_eq!(capsule_icon_color(true, true, false), [64, 156, 255]);
+    fn read_button_has_a_contrasting_amber_surface_only_for_actionable_text() {
+        let idle = button_pixels(36, 36, false, 0.0, 0.0, false);
+        let ready = button_pixels(36, 36, false, 1.0, 0.0, false);
+        let hot = button_pixels(36, 36, false, 1.0, 1.0, false);
+        let pressed = button_pixels(36, 36, false, 1.0, 1.0, true);
+        let red = |frame: &[u32], x: usize| (frame[18 * 36 + x] >> 16) as u8;
+        // Compare a point inside the disc with one inside its play glyph.
+        assert!(red(&idle, 7) < red(&idle, 18));
+        assert!(red(&ready, 7) > 230 && red(&ready, 18) < 60);
+        assert!(red(&hot, 2) > red(&ready, 2));
+        assert!(red(&pressed, 2) < red(&hot, 2));
+        assert_eq!(hot[0], idle[0]);
+    }
+
+    #[test]
+    fn button_motion_reverses_stops_and_can_skip_to_the_end() {
+        unsafe {
+            let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null());
+            let mut overlay = Overlay::new(instance, ptr::null_mut()).unwrap();
+            let read = GetDlgItem(overlay.hwnd, READ);
+            SetWindowTextW(overlay.entry, w!("测试"));
+            assert!(input::advance_motion(overlay.hwnd, true));
+            assert!((1..BUTTON_STEPS).contains(&(GetPropW(read, READY) as usize)));
+            SetWindowTextW(overlay.entry, w!(" "));
+            // Dropping the last character must remove the active style immediately.
+            assert!(GetPropW(read, READY).is_null());
+            assert!(!input::advance_motion(overlay.hwnd, true));
+            SetWindowTextW(overlay.entry, w!("再次输入"));
+            assert!(!input::advance_motion(overlay.hwnd, false));
+            assert_eq!(GetPropW(read, READY) as usize, BUTTON_STEPS);
+            let gear = GetDlgItem(overlay.hwnd, SETTINGS);
+            SetPropW(gear, HOVERED, ptr::without_provenance_mut(1));
+            for _ in 0..BUTTON_STEPS {
+                input::advance_motion(overlay.hwnd, true);
+            }
+            assert!(!input::advance_motion(overlay.hwnd, true));
+            assert_eq!(GetPropW(gear, HOVER) as usize, BUTTON_STEPS);
+            SendMessageW(gear, windows_sys::Win32::UI::Controls::WM_MOUSELEAVE, 0, 0);
+            assert!(input::advance_motion(overlay.hwnd, true));
+            assert_eq!(GetPropW(gear, HOVER) as usize, BUTTON_STEPS - 1);
+            overlay.hide(false);
+            assert!(GetPropW(read, READY).is_null());
+            assert!(GetPropW(gear, HOVER).is_null());
+        }
+    }
+
+    #[test]
+    fn hiding_during_a_press_does_not_leave_a_pressed_or_focused_frame() {
+        unsafe {
+            let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null());
+            let mut overlay = Overlay::new(instance, ptr::null_mut()).unwrap();
+            let gear = GetDlgItem(overlay.hwnd, SETTINGS);
+            for _ in 0..3 {
+                SetWindowPos(
+                    overlay.hwnd,
+                    ptr::null_mut(),
+                    -32000,
+                    -32000,
+                    WIDTH,
+                    HEIGHT,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+                SetPropW(overlay.hwnd, FOCUS_GLOW, ptr::without_provenance_mut(4));
+                SendMessageW(gear, WM_LBUTTONDOWN, 1, 0);
+                assert_eq!(GetCapture(), gear);
+                overlay.hide(false);
+                SendMessageW(overlay.hwnd, WM_TIMER, GLASS_TIMER, 0);
+                assert_ne!(GetCapture(), gear);
+                assert_eq!(capsule_glow(overlay.hwnd), 0.0);
+            }
+        }
     }
 
     #[test]
@@ -638,6 +723,7 @@ mod overlay_visual_tests {
                 ..Settings::default()
             };
             overlay.set_visual_settings(&settings, 96).unwrap();
+            assert_eq!(overlay.font_key.as_ref().unwrap().0, "Microsoft YaHei UI");
 
             let hint = GetDlgItem(overlay.hwnd, HINT);
             assert_eq!(window_text(hint), settings.overlay_placeholder);
@@ -672,12 +758,14 @@ mod overlay_visual_tests {
             overlay
                 .set_visual_settings(
                     &Settings {
+                        ui_font: "Arial".into(),
                         overlay_placeholder: String::new(),
                         ..settings
                     },
                     96,
                 )
                 .unwrap();
+            assert_eq!(overlay.font_key.as_ref().unwrap().0, "Arial");
             assert!(!hint_visible());
         }
     }

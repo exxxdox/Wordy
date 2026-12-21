@@ -1,60 +1,90 @@
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_capsule(
-    hwnd: HWND,
-    dc: HDC,
-    dest: RECT,
-    origin_x: i32,
-    origin_y: i32,
-    icon: Option<[u8; 3]>,
-    gear: bool,
-    transparent: bool,
-) {
-    let mut bounds = RECT::default();
-    unsafe { GetClientRect(hwnd, &mut bounds) };
-    let scale = bounds.bottom as f32 / HEIGHT as f32;
-    let (width, height) = (dest.right - dest.left, dest.bottom - dest.top);
-    if scale <= 0.0 || width <= 0 || height <= 0 {
-        return;
-    }
-    let glow = capsule_glow(hwnd);
-    let center = if gear { 514.0 } else { 460.0 };
+const KEY_RGB: [u8; 3] = [
+    (OVERLAY_KEY & 0xff) as u8,
+    ((OVERLAY_KEY >> 8) & 0xff) as u8,
+    ((OVERLAY_KEY >> 16) & 0xff) as u8,
+];
+const AMBER: [u8; 3] = [255, 190, 103];
+
+pub(super) fn waveform_pixels(width: i32, height: i32, glow: f32) -> Vec<u32> {
+    // Stagger the five rounded bars on focus, then leave them still while typing.
+    let scale = height as f32 / 24.0;
+    let color = blend([157, 150, 139], AMBER, glow);
     let mut pixels = Vec::with_capacity((width * height) as usize);
     for row in 0..height {
-        let y = (origin_y as f32 + row as f32 + 0.5) / scale;
+        let y = ((row as f32 + 0.5) - height as f32 * 0.5).abs() / scale;
         for col in 0..width {
-            let x = (origin_x as f32 + col as f32 + 0.5) / scale;
-            let mut color = if transparent {
-                [
-                    (OVERLAY_KEY & 0xff) as u8,
-                    ((OVERLAY_KEY >> 8) & 0xff) as u8,
-                    ((OVERLAY_KEY >> 16) & 0xff) as u8,
-                ]
-            } else {
-                capsule_color(x, y, glow)
-            };
-            if let Some(icon) = icon {
-                let x = x - center;
-                let y = y - 37.0;
-                let subpixel = 0.25 / scale;
-                let mut coverage = 0.0;
-                for (dx, dy) in [
-                    (-subpixel, -subpixel),
-                    (subpixel, -subpixel),
-                    (-subpixel, subpixel),
-                    (subpixel, subpixel),
-                ] {
-                    if capsule_icon_at(x + dx, y + dy, gear) {
-                        coverage += 0.25;
-                    }
-                }
-                color = blend(color, icon, coverage);
-            }
-            pixels.push(dib_rgb(color));
+            let x = ((col as f32 + 0.5) - width as f32 * 0.5) / scale;
+            let index = ((x + 8.0) / 4.0).round().clamp(0., 4.) as usize;
+            let rise = (glow * 1.6 - index as f32 * 0.15).clamp(0., 1.);
+            let half = 2.0 + [1.0, 4.0, 7.0, 3.5, 1.5][index] * rise;
+            let dx = x + 8.0 - index as f32 * 4.0;
+            let dy = (y - half + 1.2).max(0.);
+            let cover = (0.5 + (1.2 - (dx * dx + dy * dy).sqrt()) * scale).clamp(0., 1.);
+            pixels.push(dib_rgb(blend(KEY_RGB, color, cover)));
         }
     }
-    blit_pixels(dc, dest, &pixels);
+    pixels
+}
+
+pub(super) fn button_pixels(
+    width: i32,
+    height: i32,
+    gear: bool,
+    ready: f32,
+    hover: f32,
+    pressed: bool,
+) -> Vec<u32> {
+    let scale = width.min(height) as f32 / 36.0;
+    let hover = 1.0 - (1.0 - hover).powi(2);
+    let ready = 1.0 - (1.0 - ready).powi(3);
+    // Keep a dark glyph on the lit disc and a light glyph on the neutral one.
+    // A slow crossfade of both would make the play symbol disappear halfway.
+    let lit = !gear && ready > 0.;
+    let icon = if gear {
+        blend([216, 216, 223], AMBER, hover)
+    } else if lit {
+        [39, 27, 11]
+    } else {
+        [133, 135, 145]
+    };
+    let radius = if pressed { 14.5 } else { 16.0 + hover };
+    let zoom = if pressed { 0.80 } else { 0.90 + hover * 0.08 };
+    let subpixel = 0.25 / scale;
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for row in 0..height {
+        let y = (row as f32 + 0.5 - height as f32 * 0.5) / scale;
+        let surface = if lit {
+            let gold = blend(
+                [255, 211, 139],
+                [255, 176, 79],
+                (0.5 + y / 36.).clamp(0., 1.),
+            );
+            let warm = blend([174, 118, 57], gold, ready);
+            blend(warm, [255, 239, 196], 0.33 * hover)
+        } else {
+            blend([48, 49, 54], [76, 59, 42], hover)
+        };
+        for col in 0..width {
+            let x = (col as f32 + 0.5 - width as f32 * 0.5) / scale;
+            let cover = (0.5 + (radius - (x * x + y * y).sqrt()) * scale).clamp(0., 1.);
+            let disc = blend(KEY_RGB, surface, cover);
+            let mut coverage = 0.0;
+            for (dx, dy) in [
+                (-subpixel, -subpixel),
+                (subpixel, -subpixel),
+                (-subpixel, subpixel),
+                (subpixel, subpixel),
+            ] {
+                if capsule_icon_at((x + dx) / zoom, (y + dy) / zoom, gear) {
+                    coverage += 0.25;
+                }
+            }
+            pixels.push(dib_rgb(blend(disc, icon, coverage)));
+        }
+    }
+    pixels
 }
 
 pub(super) fn blit_pixels(dc: HDC, dest: RECT, pixels: &[u32]) {
@@ -112,15 +142,9 @@ pub(super) fn capsule_distance(x: f32, y: f32) -> f32 {
     (cx * cx + cy * cy).sqrt() + qx.max(qy).min(0.0) - 20.0
 }
 
+#[cfg(test)]
 pub(super) fn capsule_color(x: f32, y: f32, glow: f32) -> [u8; 3] {
-    capsule_color_at(x, y, capsule_distance(x, y), glow)
-}
-
-/// Distance first: the overlay renders every pixel through the alpha, shadow
-/// and color functions, and recomputing the signed distance per function
-/// dominated the open time.
-pub(super) fn capsule_color_at(x: f32, y: f32, distance: f32, glow: f32) -> [u8; 3] {
-    let (dim, delta) = capsule_shade(x, y, distance);
+    let (dim, delta) = capsule_shade(x, y, capsule_distance(x, y));
     std::array::from_fn(|channel| {
         (f32::from(dim[channel]) + glow * delta[channel])
             .round()
@@ -135,34 +159,20 @@ pub(super) fn capsule_color_at(x: f32, y: f32, distance: f32, glow: f32) -> [u8;
 fn capsule_shade(x: f32, y: f32, distance: f32) -> ([u8; 3], [f32; 3]) {
     const GRAIN: f32 = 0.009;
     let tone = ((y - SHADOW_PAD as f32) / BODY_HEIGHT as f32).clamp(0.0, 1.0);
-    let base = blend([28, 28, 30], [255; 3], (26.0 - 18.0 * tone) / 255.0);
+    let base = blend([38, 39, 44], [25, 26, 30], tone);
     let noise =
         (x as u32).wrapping_mul(0x045d_9f3b).rotate_right(9) ^ (y as u32).wrapping_mul(0x9e37_79b9);
     let grain = if noise.count_ones() & 1 == 0 { 255 } else { 0 };
-    let mut color = blend(base, [grain; 3], GRAIN);
-    let mut passed = 1.0 - GRAIN;
-    // A wide, shallow inner shade keeps the bright edge readable. A narrow dark
-    // hairline looked like black teeth where it stair-stepped around the arcs.
-    if distance >= -6.0 {
-        let amount = (distance + 6.0).clamp(0.0, 1.0) * (22.0 / 255.0);
-        color = blend(color, [0; 3], amount);
-        passed *= 1.0 - amount;
-    }
-    if distance >= -2.0 {
-        let edge = if tone < 0.35 {
-            1.0 - tone / 0.35 * (137.0 / 255.0)
-        } else {
-            (118.0 - (tone - 0.35) / 0.65 * 30.0) / 255.0
-        };
-        let amount = (distance + 2.5).clamp(0.0, 1.0) * edge;
-        color = blend(color, [255; 3], amount);
-        passed *= 1.0 - amount;
-    }
-    const GLOW: [f32; 3] = [100.0, 210.0, 255.0];
+    let glass = blend(base, [grain; 3], GRAIN);
+    // The rounded rim catches most of the warm light. A low tint in the
+    // center avoids changing the legibility of text as the focus settles.
+    let rim = (distance + 2.3).clamp(0.0, 1.0);
+    let dim = blend(glass, [255; 3], rim * (0.36 - 0.22 * tone));
+    let strength = 0.055 * tone + rim * (0.22 + 0.32 * tone);
     (
-        color,
+        dim,
         std::array::from_fn(|channel| {
-            (GLOW[channel] - f32::from(base[channel])) * 0.1 * tone * passed
+            (f32::from(AMBER[channel]) - f32::from(dim[channel])) * strength
         }),
     )
 }
@@ -373,16 +383,6 @@ pub(super) fn capsule_alpha_at(distance: f32) -> f32 {
     (0.5 - distance * 0.5).clamp(0.0, 1.0)
 }
 
-pub(super) fn capsule_icon_color(gear: bool, hovered: bool, enabled: bool) -> [u8; 3] {
-    if hovered && (gear || enabled) {
-        [64, 156, 255]
-    } else if gear || enabled {
-        [152, 152, 157]
-    } else {
-        [188, 188, 188]
-    }
-}
-
 pub(super) fn capsule_icon_at(x: f32, y: f32, gear: bool) -> bool {
     if !gear {
         // The play glyph's three vertices match the original 20px icon canvas.
@@ -475,6 +475,6 @@ pub(super) fn polygon_at(points: &[(i16, i16)], x: f32, y: f32) -> bool {
     )
 }
 pub(super) fn capsule_glow(hwnd: HWND) -> f32 {
-    let step = unsafe { GetPropW(hwnd, w!("WordyFocusGlow")) as usize };
+    let step = unsafe { GetPropW(hwnd, FOCUS_GLOW) as usize };
     1.0 - (1.0 - step as f32 / GLOW_STEPS as f32).powi(3)
 }

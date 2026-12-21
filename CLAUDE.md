@@ -106,6 +106,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - 高频更新的自绘控件先在离屏合成背景和内容，再一次提交到窗口；完整覆盖失效区域时抑制默认背景擦除。
 - 圆角文本框属于原生弹窗：外部四角填页面背景，圆角弧与 1px 边框用逐像素混合（`desktop::paint_round_field`），不要用 `RoundRect` 或窗口区域。
 - 悬停样式只在 `WM_MOUSELEAVE`/进入时重画一次，逐次 `WM_MOUSEMOVE` 重画会闪烁。
+- 悬浮输入框保留原生 EDIT 与独立背景层。焦点、声波和按钮动画只在状态变化时启动，结束或隐藏即停表；遵循 Windows 动画效果设置，关闭动画时直接绘制终态。
 - 分层窗口在首次显示前设好背景和透明色，首帧及子控件绘制完成后再揭开。
 - 后台原生线程不要 `AttachThreadInput` 到前台线程：前台常是 Tauri WebView 线程，会与主线程互锁，对话框可见但不再处理消息。原生弹窗先 `SetForegroundWindow`（短暂重试）并临时置顶；必要时 `SwitchToThisWindow`。
 - 从后台弹出的模态对话框在 `WM_INITDIALOG` 时先 `PostMessage`，显示后再请求前台；否则按键留在别的应用里，录制器收不到按键。
