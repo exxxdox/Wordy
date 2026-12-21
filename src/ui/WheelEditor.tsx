@@ -176,7 +176,8 @@ export default function WheelEditor({ snapshot, run }: Props) {
             />
           </label>
           <div className="wheel-preview">
-            <div className="relative mx-auto aspect-[634/540] w-full max-w-[420px]">
+            {/* 矮窗口为上方控件和底栏留出空间，只缩放外框，画布仍按原比例命中扇区。 */}
+            <div className="relative mx-auto aspect-[634/540] w-full max-w-[clamp(320px,100vh-438px,420px)]">
               <WheelCanvas
                 labels={wheelLabels(wheel)}
                 font={settings.ui_font}

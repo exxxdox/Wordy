@@ -38,6 +38,7 @@ Rust（edition 2024）+ Tauri 2 桌面应用。设置界面是 React（Vite + Ta
 - 日志面板由 React 渲染：`wordy_logs` 取历史，`wordy://log` 逐行推送，托盘动作会打开设置窗口并发出 `wordy://open-logs`。
 - 音频库在首次加载、打开整理页或文件、名称、引用变化时刷新。普通设置操作复用现有列表。
 - 设置页文案保持中文，不写内部实现说明。
+- 「通用」的 `src/ui/InputPreview.tsx` 展示悬浮输入框空闲态，样式与原生 `desktop/overlay` 同步。两侧波形仅示意音量，不采集音频。切换分类才播放入场动画，快照更新保留焦点和草稿；遵循 `prefers-reduced-motion`。
 
 持久化目录：`config_directory()`（`XDG_CONFIG_HOME/wordy`，未设置时 `%USERPROFILE%\.config\wordy`），含 `config.toml`、`audio_clips/` 与解包出来的 `bin/ffmpeg.exe`；托管音频从配置文件父目录推导。日志仅 `packaged` 构建在 exe 同目录写 `wordy.log`（5 MiB × 5）。图标资源在 `src-tauri/src/assets/wordy.ico`，运行时经 `include_bytes!` 使用；exe 图标由 `src-tauri/icons/icon.ico` 经 tauri-build 嵌入。精简 FFmpeg 在 `src-tauri/assets/ffmpeg.exe`（约 3.2 MB，7.1.1 交叉编译），`build.rs` 复制到 `OUT_DIR` 后同样经 `include_bytes!` 嵌入；缺失时构建仍通过，但运行时退回系统 FFmpeg。
 
@@ -48,7 +49,7 @@ mise install                     # 安装 mise.toml 固定的 Rust / Node.js / p
 .\wordy.ps1 init                 # cargo fetch + pnpm install
 .\wordy.ps1 dev [-Port 1420]     # 起始端口被占用时自动顺延（默认 1420）
 .\wordy.ps1 build -Clean -NoPause # pnpm build + release → dist/Wordy.exe
-cargo test --manifest-path src-tauri/Cargo.toml
+mise run test                     # Rust 与设置页预览测试
 ```
 
 `src-tauri/build.rs` 调用 `tauri_build::build()`，把 `src-tauri/icons/icon.ico` 写入 exe 图标资源并生成权限清单；缺失时资源管理器只显示默认图标。`src-tauri/tests/rust_icon.rs` 回归检查构建产物的 RT_ICON/RT_GROUP_ICON。

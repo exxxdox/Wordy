@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, TauriEvent } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -8,6 +8,7 @@ import WheelEditor from "./WheelEditor";
 import TrimDialog from "./TrimDialog";
 import DialogHost from "./DialogHost";
 import ToastHost from "./ToastHost";
+import InputPreview from "./InputPreview";
 import { Icon, Panel, Row, Slider, displayHotkey, useSyncedInput } from "./Controls";
 
 type Provider = "Cartesia" | "Volcengine";
@@ -127,12 +128,10 @@ export default function App() {
   const [keyInput, setKeyInput] = useState("");
   // 新增音色弹窗的草稿；为 null 时关闭。
   const [voiceDraft, setVoiceDraft] = useState<{ id: string; name: string } | null>(null);
-  const [placeholder, setPlaceholder] = useState("");
+  const [placeholderDraft, setPlaceholderDraft] = useState<string | null>(null);
   const [logs, setLogs] = useState<string[] | null>(null);
   const [audioRefreshing, setAudioRefreshing] = useState(false);
-  const content = useRef<HTMLDivElement>(null);
   const logsButton = useRef<HTMLButtonElement>(null);
-  const pending = useRef<Record<string, number>>({});
   const latestSnapshot = useRef(0);
 
   const apply = useCallback((next: Snapshot) => {
@@ -140,9 +139,8 @@ export default function App() {
     if (next.sequence <= latestSnapshot.current) return;
     latestSnapshot.current = next.sequence;
     setSnapshot(next);
-    const value = next.settings.overlay_placeholder;
-    // 只在后端值真正变化时覆盖正在编辑的输入框。
-    setPlaceholder((current) => (current === value ? current : value));
+    // 发送后仍可能收到音量等设置触发的旧值。只有后端回显了这次编辑，才让预览回到快照。
+    setPlaceholderDraft((draft) => draft === next.settings.overlay_placeholder ? null : draft);
   }, []);
 
   useEffect(() => {
@@ -219,13 +217,17 @@ export default function App() {
     };
   }, [hasSnapshot, refreshAudio, tab]);
 
-  const sendDebounced = useCallback(
-    (key: string, delay: number, action: Record<string, unknown>) => {
-      window.clearTimeout(pending.current[key]);
-      pending.current[key] = window.setTimeout(() => run(action), delay);
-    },
-    [run],
-  );
+  // 备份期间原生端暂停配置写入。待其结束再提交，切换分类时也保留未发送的内容。
+  const busy = snapshot?.busy;
+  useEffect(() => {
+    if (placeholderDraft === null || busy) return;
+    const timer = window.setTimeout(() => {
+      run({ type: "set_placeholder", value: placeholderDraft }).catch(() => {
+        setPlaceholderDraft((draft) => draft === placeholderDraft ? null : draft);
+      });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [placeholderDraft, busy, run]);
 
   // 数字输入用本地草稿立即回显：快照回来前输入框不会跳回旧值，上下箭头才跟手。
   const rollingSeconds = useSyncedInput(
@@ -279,6 +281,7 @@ export default function App() {
   }
 
   const { settings } = snapshot;
+  const placeholder = placeholderDraft ?? settings.overlay_placeholder;
   const provider = settings.active_tts_provider;
   const info = providerInfo(settings, provider);
   const voices =
@@ -288,12 +291,11 @@ export default function App() {
     provider === "Cartesia"
       ? settings.tts_providers.Cartesia.voice_id
       : (settings.tts_providers.Volcengine.voice_list[0]?.id ?? null);
-  const fontHint = !settings.ui_font
-    ? "使用内置字体栈。"
-    : snapshot.fonts.includes(settings.ui_font)
-      ? `界面使用「${settings.ui_font}」。`
-      : `未安装「${settings.ui_font}」，已回退到内置字体。`;
-  const current = TABS.find((item) => item.id === tab) ?? TABS[0];
+  const fontHint = settings.ui_font && !snapshot.fonts.includes(settings.ui_font)
+    ? `未安装「${settings.ui_font}」，已回退到内置字体。`
+    : "设置页与输入框共用。";
+  const currentIndex = TABS.findIndex((item) => item.id === tab);
+  const current = TABS[currentIndex];
   const cable = snapshot.cable_status;
   const cableOutput = cable.state === "ready" ? cable.output : null;
   const cableHint = cable.state === "unavailable"
@@ -327,15 +329,11 @@ export default function App() {
             <span className="brand-caption">设置</span>
           </div>
         </div>
-        <nav className="rail-nav" aria-label="设置分类">
+        <nav className="rail-nav" aria-label="设置分类" style={{ "--current": currentIndex } as CSSProperties}>
           {TABS.map((item) => (
             <button
               key={item.id}
-              onClick={() => {
-                setTab(item.id);
-                // 分区共用滚动容器，切换时从标题后的第一项开始。
-                if (item.id !== tab) content.current?.scrollTo(0, 0);
-              }}
+              onClick={() => setTab(item.id)}
               aria-current={tab === item.id ? "page" : undefined}
               className="rail-item"
             >
@@ -370,21 +368,28 @@ export default function App() {
 
       <div className="content">
         <header className="content-head" data-tauri-drag-region="deep">
-          <div className="content-heading">
+          <div className="content-heading" key={tab}>
             <h1 className="content-title">{current.label}</h1>
             <p className="content-sub">{current.hint}</p>
           </div>
-          <span className="chip" role="status">
+          <span className={`chip ${outputChip.tone}`} role="status">
             <span className={`chip-dot ${outputChip.tone}`} aria-hidden="true" />
             {outputChip.text}
           </span>
         </header>
 
-        <div className={tab === "wheels" ? "content-body wheel-grid" : "content-body"} ref={content}>
+        {/* 仅在切换分类时回到顶部并播放入场动效。快照更新时保留滚动位置、输入焦点和弹窗。 */}
+        <div key={tab} className={tab === "wheels" ? "content-body wheel-grid" : "content-body"} data-tab={tab}>
           {tab === "local" && (
             <>
+              <InputPreview
+                hint={placeholder}
+                hotkey={settings.hotkey}
+                opacity={settings.overlay_opacity}
+                volume={settings.volume}
+              />
               <Panel title="快捷键与播放" icon="local">
-                <Row label="全局快捷键" hint="打开输入框，输入要朗读的文字。">
+                <Row label="全局快捷键" hint="唤起或收起输入框。">
                   <div className="hotkey-control">
                     <kbd>{displayHotkey(settings.hotkey) || "未设置"}</kbd>
                     <button
@@ -396,7 +401,7 @@ export default function App() {
                     </button>
                   </div>
                 </Row>
-                <Row label="播放时自动按住某键" htmlFor="hold-key" hint="播放前按下此键，结束后自动松开。">
+                <Row label="播放时自动按键" htmlFor="hold-key" hint="播放前按住，结束后松开。">
                   <div className="hotkey-control">
                     <kbd>{displayHotkey(settings.hold_key) || "未设置"}</kbd>
                     <button
@@ -415,17 +420,47 @@ export default function App() {
                 </Row>
                 <Slider
                   label="朗读音量"
-                  hint="范围 0.50x–2.00x，默认 1.00x。"
+                  hint="可调至 0.50–2.00 倍，默认 1.00 倍。"
                   value={settings.volume}
                   min={0.5}
                   max={2}
                   step={0.05}
-                  display={`${settings.volume.toFixed(2)}x`}
+                  display={`${settings.volume.toFixed(2)}×`}
                   onChange={(value) => run({ type: "set_volume", value })}
                 />
               </Panel>
 
-              <Panel title="界面与显示" icon="display">
+              <Panel title="悬浮输入框" icon="wave">
+                <Row label="提示文字" htmlFor="placeholder" hint="输入框为空时显示。">
+                  <input
+                    id="placeholder"
+                    className="field"
+                    value={placeholder}
+                    onChange={(event) => setPlaceholderDraft(event.target.value)}
+                  />
+                </Row>
+                <Row label="固定在屏幕中心" htmlFor="fixed-center" hint="关闭后可拖动并记住位置。">
+                  <div className="switch-control">
+                    <Check
+                      id="fixed-center"
+                      checked={settings.fixed_center}
+                      onChange={(value) => run({ type: "set_fixed_center", value })}
+                    />
+                  </div>
+                </Row>
+                <Slider
+                  label="背景不透明度"
+                  hint="只调整背景，文字保持清晰。"
+                  value={settings.overlay_opacity}
+                  min={0.3}
+                  max={1}
+                  step={0.01}
+                  display={`${Math.round(settings.overlay_opacity * 100)}%`}
+                  onChange={(value) => run({ type: "set_opacity", value })}
+                />
+              </Panel>
+
+              <Panel title="界面与日志" icon="display">
                 <Row label="界面字体" htmlFor="ui-font" hint={fontHint}>
                   <select
                     id="ui-font"
@@ -439,38 +474,7 @@ export default function App() {
                     ))}
                   </select>
                 </Row>
-                <Row label="输入框提示文字" htmlFor="placeholder" hint="输入框为空时显示的文字。">
-                  <input
-                    id="placeholder"
-                    className="field"
-                    value={placeholder}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      setPlaceholder(value);
-                      sendDebounced("placeholder", 250, { type: "set_placeholder", value });
-                    }}
-                  />
-                </Row>
-                <Slider
-                  label="输入框背景不透明度"
-                  hint="只调整背景透明度，文字保持清晰。"
-                  value={settings.overlay_opacity}
-                  min={0.3}
-                  max={1}
-                  step={0.01}
-                  display={`${Math.round(settings.overlay_opacity * 100)}%`}
-                  onChange={(value) => run({ type: "set_opacity", value })}
-                />
-                <Row label="固定出现在屏幕中心" htmlFor="fixed-center" hint="关闭后可拖动输入框，并记住上次位置。">
-                  <div className="switch-control">
-                    <Check
-                      id="fixed-center"
-                      checked={settings.fixed_center}
-                      onChange={(value) => run({ type: "set_fixed_center", value })}
-                    />
-                  </div>
-                </Row>
-                <Row label="日志等级" htmlFor="log-level" hint="调整日志记录的详细程度。">
+                <Row label="日志等级" htmlFor="log-level" hint="选择日志的详细程度。">
                   <select
                     id="log-level"
                     className="field"
@@ -494,7 +498,8 @@ export default function App() {
                         下载 VB-CABLE
                       </button>
                     )}
-                    <button className="btn" disabled={audioRefreshing} onClick={refreshAudio}>
+                    <button className="btn refresh-btn" aria-busy={audioRefreshing} disabled={audioRefreshing} onClick={refreshAudio}>
+                      <Icon name="refresh" />
                       {audioRefreshing ? "正在检测…" : "刷新设备"}
                     </button>
                   </div>
@@ -756,7 +761,7 @@ export default function App() {
 
           {tab === "backup" && (
             <Panel title="定时备份" icon="export">
-              <Row label="启用自动备份" hint="加密备份保存在备份目录下的 auto 文件夹，到期后会在 Wordy 运行时补做。">
+              <Row label="启用自动备份" htmlFor="auto-backup" hint="加密备份保存在备份目录下的 auto 文件夹，到期后会在 Wordy 运行时补做。">
                 <Check
                   id="auto-backup"
                   checked={settings.auto_backup_enabled}
@@ -818,8 +823,8 @@ export default function App() {
 
         <footer className="content-foot">
           <span>关闭窗口后在托盘继续运行</span>
-          <button className="btn" onClick={closeSettings}>
-            关闭设置
+          <button className="btn close-settings" onClick={closeSettings} aria-label="关闭设置" aria-keyshortcuts="Escape">
+            关闭设置 <kbd>Esc</kbd>
           </button>
         </footer>
       </div>

@@ -18,8 +18,8 @@ description = "构建设置界面与 release 版 Wordy.exe"
 run = "pwsh -NoProfile -File ./wordy.ps1 build -NoPause"
 
 [tasks.test]
-description = "运行 Rust 测试与轮盘预览前端测试"
+description = "运行 Rust 与设置页预览测试"
 run = [
   "cargo test --locked --manifest-path src-tauri/Cargo.toml",
-  "node --test tests/wheel-preview.test.mjs",
+  "node --test tests/wheel-preview.test.mjs tests/input-preview.test.mjs",
 ]
